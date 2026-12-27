@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
     private var timer: CountDownTimer? = null
     private var saved by mutableStateOf(false)
     private val hideSaved = Runnable { saved = false }
+    private var chosenIso by mutableStateOf(0) // 0 means auto
     private var raw by mutableStateOf(false) // RAW uses the manual controls, saves DNG
     private var rawReader: ImageReader? = null
     private var rawImage: Image? = null
@@ -157,8 +158,21 @@ class MainActivity : ComponentActivity() {
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SPEEDS.filter { it.second * 1e9 <= max }.forEach { (name, seconds) ->
                             val ns = (seconds * 1e9).toLong()
-                            FilterChip(selected = shutterNs == ns, onClick = { shutterNs = ns },
+                            FilterChip(selected = shutterNs == ns, onClick = { shutterNs = ns; resumePreview() },
                                 label = { Text(name, color = if (shutterNs == ns) Color.Black else Color.White) })
+                        }
+                    }
+                    val isos = info[CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE]!!
+                    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("ISO", color = Color.White)
+                        val choices = listOf(50, 100, 200, 400, 800, 1600, 3200, 6400)
+                            .filter { it >= isos.lower && it <= isos.upper }
+                        (listOf(0) + choices).forEach { value ->
+                            FilterChip(selected = chosenIso == value, onClick = { chosenIso = value; resumePreview() },
+                                label = { Text(if (value == 0) "Auto" else "$value",
+                                    color = if (chosenIso == value) Color.Black else Color.White) })
                         }
                     }
                     val nearest = info[CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE] ?: 0f
@@ -227,6 +241,7 @@ class MainActivity : ComponentActivity() {
     // remembers what auto exposure chose, so we can work out the ISO
     private val meter = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
+            if (result[CaptureResult.CONTROL_AE_MODE] == CaptureResult.CONTROL_AE_MODE_OFF) return
             meteredIso = result[CaptureResult.SENSOR_SENSITIVITY] ?: meteredIso
             meteredNs = result[CaptureResult.SENSOR_EXPOSURE_TIME] ?: meteredNs
         }
@@ -244,8 +259,8 @@ class MainActivity : ComponentActivity() {
         val isoRange = info[CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE]!!
         val times = info[CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE]!!
         val time = shutterNs.coerceIn(times.lower, times.upper)
-        val iso = (meteredIso.toDouble() * meteredNs / time).toInt()
-            .coerceIn(isoRange.lower, isoRange.upper)
+        val iso = if (chosenIso != 0) chosenIso else
+            (meteredIso.toDouble() * meteredNs / time).toInt().coerceIn(isoRange.lower, isoRange.upper)
 
         val request = device!!.createCaptureRequest(CameraDevice.TEMPLATE_MANUAL)
         request.addTarget(if (raw) rawReader!!.surface else reader!!.surface)
@@ -344,6 +359,24 @@ class MainActivity : ComponentActivity() {
         main.postDelayed(hideSaved, 2000)
     }
 
+    // with a fixed ISO, make the preview match the brightness of the photo
+    private fun applyPreviewExposure(request: CaptureRequest.Builder) {
+        if (!manual || chosenIso == 0) {
+            request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            return
+        }
+        val isoRange = info[CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE]!!
+        val times = info[CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE]!!
+        val wanted = shutterNs.coerceIn(times.lower, times.upper)
+        // keep the preview moving: cap at 1/15 s and raise preview ISO to make up for it
+        val time = wanted.coerceAtMost(66_666_666L)
+        val iso = (chosenIso.toDouble() * wanted / time).coerceAtMost(isoRange.upper.toDouble()).toInt()
+        request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+        request.set(CaptureRequest.SENSOR_SENSITIVITY, iso.coerceAtLeast(isoRange.lower))
+        request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, time)
+        request.set(CaptureRequest.SENSOR_FRAME_DURATION, time.coerceAtLeast(33_333_333L))
+    }
+
     private fun captureAuto(s: CameraCaptureSession) {
         val request = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
         request.addTarget(reader!!.surface)
@@ -355,6 +388,7 @@ class MainActivity : ComponentActivity() {
         if (exposing) return // don't restart the preview during a long shot
         val request = previewRequest ?: return
         applyFocus(request)
+        applyPreviewExposure(request)
         session?.setRepeatingRequest(request.build(), meter, main)
     }
 
