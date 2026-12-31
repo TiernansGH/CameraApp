@@ -5,6 +5,14 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -75,6 +83,9 @@ class MainActivity : ComponentActivity() {
     private var saved by mutableStateOf(false)
     private val hideSaved = Runnable { saved = false }
     private var chosenIso by mutableStateOf(0) // 0 means auto
+    private var filter by mutableStateOf(0) // 0 none, 1 IR black and white, 2 IR false colour
+    private var shotFilter = 0
+    private var processing by mutableStateOf(false)
     private var raw by mutableStateOf(false) // RAW uses the manual controls, saves DNG
     private var rawReader: ImageReader? = null
     private var rawImage: Image? = null
@@ -153,6 +164,14 @@ class MainActivity : ComponentActivity() {
                     FilterChip(selected = raw, onClick = { manual = true; raw = true; resumePreview() },
                         label = { Text("RAW", color = if (raw) Color.Black else Color.White) })
                 }
+                if (!manual) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("No filter", "IR B&W", "IR Color").forEachIndexed { index, name ->
+                            FilterChip(selected = filter == index, onClick = { filter = index },
+                                label = { Text(name, color = if (filter == index) Color.Black else Color.White) })
+                        }
+                    }
+                }
                 if (manual) {
                     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -190,6 +209,7 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.height(32.dp), contentAlignment = Alignment.Center) {
                     if (exposing) Text(if (secondsLeft > 0) "Hold still... $secondsLeft s left" else "Hold still... finishing",
                         color = Color.Yellow)
+                    else if (processing) Text("Processing...", color = Color.Yellow)
                     else if (saved) Text("Saved", color = Color.Green)
                 }
                 Button(onClick = { capture() }, modifier = Modifier.padding(bottom = 16.dp)) { Text("Capture") }
@@ -249,7 +269,8 @@ class MainActivity : ComponentActivity() {
 
     private fun capture() {
         val s = session ?: return
-        if (exposing) return // ignore taps during a long shot
+        if (exposing || processing) return // ignore taps while busy
+        shotFilter = if (manual) 0 else filter
         saved = false
         trail.clear()
         drift = Offset.Zero
@@ -397,6 +418,72 @@ class MainActivity : ComponentActivity() {
             val buffer = image.planes[0].buffer
             ByteArray(buffer.remaining()).also { buffer.get(it) }
         } ?: return
+        val chosen = shotFilter
+        if (chosen == 0) return writeJpeg(bytes)
+        processing = true
+        Thread {
+            try {
+                val result = infrared(bytes, chosen == 2)
+                main.post { processing = false; writeJpeg(result) }
+            } catch (e: Throwable) { // includes running out of memory
+                main.post { processing = false; toast("Filter failed") }
+            }
+        }.start()
+    }
+
+    // imitates infrared from the visible colours
+    private fun infrared(bytes: ByteArray, colour: Boolean): ByteArray {
+        val turn = when (ExifInterface(ByteArrayInputStream(bytes))
+            .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        val options = BitmapFactory.Options().apply { inMutable = true }
+        var image = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)!!
+        val row = IntArray(image.width)
+        val random = java.util.Random()
+        for (y in 0 until image.height) {
+            image.getPixels(row, 0, image.width, 0, y, image.width, 1)
+            for (x in row.indices) {
+                val r = row[x] shr 16 and 255
+                val g = row[x] shr 8 and 255
+                val b = row[x] and 255
+                row[x] = if (colour) {
+                    val leaf = maxOf(0, g - (r + b) / 2) // how green it is
+                    val sky = maxOf(0, b - maxOf(r, g)) // how blue it is
+                    android.graphics.Color.rgb(
+                        (r + leaf * 5 / 2 - sky * 3 / 10).coerceIn(0, 255),
+                        (g - leaf * 4 / 5 - sky / 10).coerceIn(0, 255),
+                        (b + leaf / 2).coerceIn(0, 255))
+                } else {
+                    // greens go bright, blues go dark, plus a little grain
+                    val v = ((r * 4 + g * 16 - b * 10) / 10 + random.nextInt(13) - 6).coerceIn(0, 255)
+                    android.graphics.Color.rgb(v, v, v)
+                }
+            }
+            image.setPixels(row, 0, image.width, 0, y, image.width, 1)
+        }
+        if (!colour) { // soft glow: blend a blurred copy over the picture
+            val small = Bitmap.createScaledBitmap(image, image.width / 16, image.height / 16, true)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.SCREEN)
+                alpha = 70
+            }
+            android.graphics.Canvas(image).drawBitmap(small, null,
+                android.graphics.Rect(0, 0, image.width, image.height), paint)
+        }
+        if (turn != 0f) {
+            image = Bitmap.createBitmap(image, 0, 0, image.width, image.height,
+                Matrix().apply { postRotate(turn) }, true)
+        }
+        val out = ByteArrayOutputStream()
+        image.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        return out.toByteArray()
+    }
+
+    private fun writeJpeg(bytes: ByteArray) {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "camerny_${System.currentTimeMillis()}.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
